@@ -1,67 +1,119 @@
+import os
+import torch
+import logging
 
-def speech_to_text(audio_binary):
+# Configure logging
+logging.basicConfig(level=logging.DEBUG)
+logger = logging.getLogger(__name__)
 
-	# Set up Watson Speech-to-Text HTTP Api url
-	base_url = 'https://sn-watson-stt.labs.skills.network'
-	api_url = base_url+'/speech-to-text/api/v1/recognize'
+from langchain_core.prompts import PromptTemplate  # Updated import per deprecation notice
+from langchain.chains import RetrievalQA
+from langchain_huggingface import HuggingFaceEmbeddings
+from langchain_community.document_loaders import PyPDFLoader
+from langchain_community.vectorstores import Chroma
+from langchain_text_splitters import RecursiveCharacterTextSplitter
+from langchain_ibm import ChatWatsonx
+# Check for GPU availability and set the appropriate device for computation.
+DEVICE = "cuda:0" if torch.cuda.is_available() else "cpu"
 
-	# Set up parameters for our HTTP request
-	params = {
-		'model': 'en-US_Multimedia',
-	}
+# Global variables
+conversation_retrieval_chain = None
+chat_history = []
+llm_hub = None
+embeddings = None
 
-	# Set up the body of our HTTP request
-	body = audio_binary
+# Function to initialize the language model and its embeddings
+def init_llm():
+    global llm_hub, embeddings
 
-	# Send a HTTP Post request
-	response = requests.post(api_url, params=params, data=audio_binary).json()
+    logger.info("Initializing ChatWatsonx and embeddings...")
 
-	# Parse the response to get our transcribed text
-	text = 'null'
-	while bool(response.get('results')):
-		print('speech to text response:', response)
-		text = response.get('results').pop().get('alternatives').pop().get('transcript')
-		print('recognised text: ', text)
-		return text
+    # Llama Model Configuration
+    MODEL_ID = "meta-llama/llama-4-maverick-17b-128e-instruct-fp8"
+    WATSONX_URL = "https://us-south.ml.cloud.ibm.com"
+    PROJECT_ID = "skills-network"
 
-def openai_process_message(user_message):
-    # Set the prompt for OpenAI Api
-    prompt = "Act like a personal assistant. You can respond to questions, translate sentences, summarize news, and give recommendations. Keep responses concise - 2 to 3 sentences maximum."
-    # Call the OpenAI Api to process our prompt
-    openai_response = openai_client.chat.completions.create(
-        model="gpt-6-luna", 
-        messages=[
-            {"role": "system", "content": prompt},
-            {"role": "user", "content": user_message}
-        ],
-        max_completion_tokens=1000
+    # Model parameters
+    model_parameters = {
+        "max_tokens": 256,
+        "temperature": 0.1,
+    }
+
+    # Initialize Watsonx LLM
+
+    llm_hub = ChatWatsonx(
+    model_id=MODEL_ID,
+    url=WATSONX_URL,
+    project_id=PROJECT_ID,
+    params=model_parameters
+)
+    logger.debug("ChatWatsonx initialized: %s", llm_hub)
+
+    # Initialize embeddings
+    embeddings = HuggingFaceEmbeddings(
+        model_name="sentence-transformers/all-MiniLM-L6-v2",
+        model_kwargs={"device": DEVICE}
     )
-    print("openai response:", openai_response)
-    # Parse the response to get the response message for our prompt
-    response_text = openai_response.choices[0].message.content
-    return response_text
+    logger.debug("Embeddings initialized with device: %s", DEVICE)
 
-def text_to_speech(text, voice=""):
-	# Set up Watson Text-to-Speech HTTP Api url
-	base_url = '...'
-    api_url = base_url + '/text-to-speech/api/v1/synthesize?output=output_text.wav'
+# Function to process a PDF document
+def process_document(document_path):
+    global conversation_retrieval_chain
 
-	# Adding voice parameter in api_url if the user has selected a preferred voice
-	if voice != "" and voice != "default":
-        api_url += "&voice=" + voice
+    logger.info("Loading document from path: %s", document_path)
 
-	# Set the headers for our HTTP request
-    headers = {
-        'Accept': 'audio/wav',
-        'Content-Type': 'application/json',
-    }
+    loader = PyPDFLoader(document_path)
+    documents = loader.load()
+    logger.debug("Loaded %d document(s)", len(documents))
 
-	# Set the body of our HTTP request
-    json_data = {
-        'text': text,
-    }
+    # Split the document into chunks
+    text_splitter = RecursiveCharacterTextSplitter(chunk_size=1024, chunk_overlap=64)
+    texts = text_splitter.split_documents(documents)
+    logger.debug("Document split into %d text chunks", len(texts))
 
-	# Send a HTTP Post request to Watson Text-to-Speech Service
-    response = requests.post(api_url, headers=headers, json=json_data)
-    print('text to speech response:', response)
-    return response.content
+    # Create Chroma vector store
+    logger.info("Initializing Chroma vector store from documents...")
+    db = Chroma.from_documents(texts, embedding=embeddings)
+    logger.debug("Chroma vector store initialized.")
+
+    # Optional: Log available collections
+    try:
+        collections = db._client.list_collections()  # _client is internal; adjust if needed
+        logger.debug("Available collections in Chroma: %s", collections)
+    except Exception as e:
+        logger.warning("Could not retrieve collections from Chroma: %s", e)
+
+    # Build the QA chain
+    conversation_retrieval_chain = RetrievalQA.from_chain_type(
+        llm=llm_hub,
+        chain_type="stuff",
+        retriever=db.as_retriever(search_type="mmr", search_kwargs={'k': 6, 'lambda_mult': 0.25}),
+        return_source_documents=False,
+        input_key="question"
+    )
+    logger.info("RetrievalQA chain created successfully.")
+
+# Function to process a user prompt
+def process_prompt(prompt):
+    global conversation_retrieval_chain
+    global chat_history
+
+    logger.info("Processing prompt: %s", prompt)
+    if chat_history:
+        history_text = "\n".join(f"Q: {q}\nA: {a}" for q, a in chat_history[-3:])
+        full_prompt = f"Previous conversation:\n{history_text}\n\nNew question: {prompt}"
+    else:
+        full_prompt = prompt
+    output = conversation_retrieval_chain.invoke({"question": full_prompt})
+    answer = output["result"]
+    logger.debug("Model response: %s", answer)
+
+    # Update chat history
+    chat_history.append((prompt, answer))
+    logger.debug("Chat history updated. Total exchanges: %d", len(chat_history))
+
+    return answer
+
+# Initialize the language model
+init_llm()
+logger.info("LLM and embeddings initialization complete.")
