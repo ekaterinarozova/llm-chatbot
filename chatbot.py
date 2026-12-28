@@ -5,8 +5,6 @@ model = AutoModelForSeq2SeqLM.from_pretrained(model_name)
 tokenizer = AutoTokenizer.from_pretrained(model_name)
 conversation_history = []
 print("Chatbot ready! (type 'exit' to quit)\n")
-history_string = "\n".join(conversation_history)
-input_text = input("> ")
 while True:
     # keep only last few exchanges (prevents confusion)
     conversation_history = conversation_history[-6:]
@@ -42,9 +40,3 @@ while True:
 
     conversation_history.append(f"User: {input_text}")
     conversation_history.append(f"Bot: {response}")
-
-  
-
-
-
-
