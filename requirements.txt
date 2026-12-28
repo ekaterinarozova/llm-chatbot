@@ -1,0 +1,14 @@
+flask
+torch
+transformers
+gradio
+langchain<1.0
+langchain-core
+langchain-community
+langchain-huggingface
+langchain-text-splitters
+langchain-ibm
+ibm-watsonx-ai
+sentence-transformers
+chromadb
+pypdf
