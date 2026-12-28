@@ -1,51 +1,43 @@
-@app.route('/', methods=['GET'])
-def index():
-	return render_template('index.html')
-base_url = "htfrom worker import speech_to_text, text_to_speech, openai_process_message
-from worker import speech_to_text, text_to_speech, openai_process_message
+"""Flask API for asking questions about a PDF document."""
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
-@app.route('/speech-to-text', methods=['POST'])
-def speech_to_text_route():
-    print("processing speech-to-text")
-    audio_binary = request.data # Get the user's speech from their request
-    text = speech_to_text(audio_binary) # Call speech_to_text function to transcribe the speech
+from flask import Flask, jsonify, request
+from werkzeug.utils import secure_filename
 
-	# Return the response back to the user in JSON format
-    response = app.response_class(
-        response=json.dumps({'text': text}),
-        status=200,
-        mimetype='application/json'
-    )
-    print(response)
-    print(response.data)
-    return response
+import worker
 
-@app.route('/process-message', methods=['POST'])
+app = Flask(__name__)
+app.config["MAX_CONTENT_LENGTH"] = 10 * 1024 * 1024  # 10 MB upload limit
+
+
+@app.route("/process-document", methods=["POST"])
+def process_document_route():
+    """Receive a PDF and prepare it for questions."""
+    file = request.files.get("file")
+    if file is None or not file.filename.lower().endswith(".pdf"):
+        return jsonify({"error": "Upload a PDF in the 'file' field."}), 400
+
+    with TemporaryDirectory() as folder:
+        path = Path(folder) / (secure_filename(file.filename) or "document.pdf")
+        file.save(path)
+        worker.process_document(str(path))
+
+    return jsonify({"message": "Document processed. You can now ask questions."})
+
+
+@app.route("/process-message", methods=["POST"])
 def process_message_route():
-    user_message = request.json['userMessage'] # Get user's message from their request
-    print('user_message', user_message)
+    """Answer a question about the uploaded document."""
+    data = request.get_json(silent=True) or {}
+    message = str(data.get("userMessage", "")).strip()
+    if not message:
+        return jsonify({"error": "Send a non-empty 'userMessage'."}), 400
+    if worker.conversation_retrieval_chain is None:
+        return jsonify({"error": "Upload a document first."}), 400
 
-    voice = request.json['voice'] # Get user's preferred voice from their request
-    print('voice', voice)
+    return jsonify({"botResponse": worker.process_prompt(message)})
 
-	# Call openai_process_message function to process the user's message and get a response back
-    openai_response_text = openai_process_message(user_message)
 
-	# Clean the response to remove any emptylines
-    openai_response_text = os.linesep.join([s for s in openai_response_text.splitlines() if s])
-
-	# Call our text_to_speech function to convert OpenAI Api's reponse to speech
-    openai_response_speech = text_to_speech(openai_response_text, voice)
-
-    # convert openai_response_speech to base64 string so it can be sent back in the JSON response
-    openai_response_speech = base64.b64encode(openai_response_speech).decode('utf-8')
-
-	# Send a JSON response back to the user containing their message's response both in text and speech formats
-    response = app.response_class(
-        response=json.dumps({"openaiResponseText": openai_response_text, "openaiResponseSpeech": openai_response_speech}),
-        status=200,
-        mimetype='application/json'
-    )
-
-    print(response)
-    return response
+if __name__ == "__main__":
+    app.run(host="127.0.0.1", port=8000)
